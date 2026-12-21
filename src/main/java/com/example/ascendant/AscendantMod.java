@@ -1,6 +1,7 @@
 package com.example.ascendant;
 
 import com.example.ascendant.entity.AscendantEntity;
+import com.example.ascendant.item.VoidBladeItem;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.item.Item;
@@ -33,6 +34,9 @@ public class AscendantMod {
     public static final RegistryObject<Item> ASCENDANT_SPAWN_EGG =
             ITEMS.register("ascendant_spawn_egg", () -> new ForgeSpawnEggItem(
                     ASCENDANT, 0xFFFFFF, 0x000000, new Item.Properties()));
+
+    public static final RegistryObject<Item> VOID_BLADE =
+            ITEMS.register("void_blade", () -> new VoidBladeItem(new Item.Properties().stacksTo(1)));
 
     public AscendantMod() {
         IEventBus bus = FMLJavaModLoadingContext.get().getModEventBus();
