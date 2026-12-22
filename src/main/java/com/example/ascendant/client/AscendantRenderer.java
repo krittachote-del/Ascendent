@@ -64,6 +64,8 @@ public class AscendantRenderer extends EntityRenderer<AscendantEntity> {
         if (phase == 2) {
             pose.scale(1.25f, 1.25f, 1.25f);
         }
+        float size = entity.getEntityData().get(AscendantEntity.SIZE) / 100.0f;
+        pose.scale(size, size, size);
         pose.translate(0.0, -0.55 * kneel, 0.0);
         pose.mulPose(Axis.XP.rotationDegrees(35.0f * kneel));
 

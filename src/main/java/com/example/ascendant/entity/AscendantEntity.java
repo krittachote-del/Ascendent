@@ -1,6 +1,7 @@
 package com.example.ascendant.entity;
 
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
@@ -16,6 +17,9 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.BossEvent;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.entity.Marker;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -31,6 +35,7 @@ import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.level.block.Blocks;
 
 /**
  * Ascendant, stage 1: two phases.
@@ -51,9 +56,12 @@ public class AscendantEntity extends Monster {
     /** Ticks left of the infinity flash shown when phase 1 is hit. */
     public static final EntityDataAccessor<Integer> FLASH =
             SynchedEntityData.defineId(AscendantEntity.class, EntityDataSerializers.INT);
+    /** Size in percent: 100 is normal, larger during the cinematic. */
+    public static final EntityDataAccessor<Integer> SIZE =
+            SynchedEntityData.defineId(AscendantEntity.class, EntityDataSerializers.INT);
 
     private static final int PHASE_CHANGE_TICKS = 100;
-    private static final int FINAL_DEATH_TICKS = 100;
+    private static final int FINAL_DEATH_TICKS = 140;
     private static final int INVULN_AFTER_CHANGE = 100;
     private static final double TELEPORT_LIMIT = 30_000_000.0D;
     private static final String GLYPHS = "#%&$@*?!^~";
@@ -74,6 +82,14 @@ public class AscendantEntity extends Monster {
     private boolean allowRemoval = false;
     private boolean allowDeath = false;
     private boolean announced = false;
+    private int abilityCd = 200;
+    private int airTicks = -1;
+    private int worldEndTicks = -1;
+    private boolean worldEndUsed = false;
+    private Difficulty savedDifficulty = null;
+    private Marker camera = null;
+    private BlockPos blockOrigin = null;
+    private int blockIdx = -1;
 
     public AscendantEntity(EntityType<? extends Monster> type, Level level) {
         super(type, level);
@@ -100,6 +116,7 @@ public class AscendantEntity extends Monster {
         this.entityData.define(DEATH_T, 0);
         this.entityData.define(DEATH_KIND, 0);
         this.entityData.define(FLASH, 0);
+        this.entityData.define(SIZE, 100);
     }
 
     @Override
@@ -120,6 +137,10 @@ public class AscendantEntity extends Monster {
 
     @Override
     public boolean removeWhenFarAway(double distance) {
+        return false;
+    }
+
+    public boolean shouldDespawnInPeaceful() {
         return false;
     }
 
@@ -165,6 +186,8 @@ public class AscendantEntity extends Monster {
         if ((reason == Entity.RemovalReason.KILLED || reason == Entity.RemovalReason.DISCARDED) && !allowRemoval) {
             if (phase() == 1) {
                 beginPhaseChange();
+            } else if (!worldEndUsed && worldEndTicks < 0 && this.entityData.get(DEATH_T) == 0) {
+                startWorldEnd();
             }
             return;
         }
@@ -253,9 +276,18 @@ public class AscendantEntity extends Monster {
             if (t == 30) {
                 title("THE END IS COMING", "", ChatFormatting.DARK_RED, 10, 60, 30);
             }
+            if (t == 60) {
+                title("TO BE CONTINUE", "", ChatFormatting.WHITE, 10, 40, 20);
+            }
+            if (t == 110) {
+                title("END", "", ChatFormatting.DARK_GRAY, 10, 30, 20);
+            }
+            ensureCamera(server);
+            moveCamera(server, 8.0D, 5.0D + 0.4D * t);
             if (t >= FINAL_DEATH_TICKS) {
                 allowRemoval = true;
                 allowDeath = true;
+                clearCamera(server);
                 this.entityData.set(DEATH_T, 0);
                 this.die(this.damageSources().mobAttack(this));
                 return;
@@ -309,6 +341,27 @@ public class AscendantEntity extends Monster {
         updateBar(server);
 
         if (phase() == 2) {
+            if (worldEndTicks >= 0) {
+                worldEndTick(server);
+                return;
+            }
+            if (airTicks >= 0) {
+                airTicks++;
+                if (airTicks == 20) {
+                    airPunch(server);
+                }
+                if (airTicks >= 30) {
+                    airTicks = -1;
+                    abilityCd = 200;
+                }
+                return;
+            }
+            if (abilityCd > 0) {
+                abilityCd--;
+            } else if (this.getTarget() != null) {
+                airTicks = 0;
+                say("Feel the void.");
+            }
             if (speechCooldown > 0) {
                 speechCooldown--;
             } else {
@@ -348,6 +401,176 @@ public class AscendantEntity extends Monster {
         }
         if (phase() == 1) {
             this.bossEvent.setProgress(1.0F);
+        }
+    }
+
+    private static void eraseEntity(Entity e) {
+        if (e instanceof Player) {
+            return;
+        }
+        if (e instanceof LivingEntity living) {
+            living.hurt(living.damageSources().generic(), Float.MAX_VALUE);
+        }
+        e.discard();
+        if (!e.isRemoved()) {
+            e.setRemoved(Entity.RemovalReason.DISCARDED);
+        }
+        if (!e.isRemoved()) {
+            e.remove(Entity.RemovalReason.KILLED);
+        }
+        if (!e.isRemoved()) {
+            e.setPos(e.getX(), -10_000.0D, e.getZ());
+            e.discard();
+        }
+    }
+
+    /** Air punch: every mob within 40 blocks takes infinite damage and is erased. Players are spared. */
+    private void airPunch(ServerLevel server) {
+        AABB box = this.getBoundingBox().inflate(40.0D);
+        for (LivingEntity l : server.getEntitiesOfClass(LivingEntity.class, box,
+                e -> e != this && !(e instanceof Player) && e.isAlive())) {
+            eraseEntity(l);
+        }
+        say("The world cracks open.");
+        server.playSound(null, getX(), getY(), getZ(), SoundEvents.WARDEN_ROAR, SoundSource.HOSTILE, 6.0F, 0.4F);
+    }
+
+    /** Puts a camera marker in front of Ascendant, so players see the scene from there. */
+    private void ensureCamera(ServerLevel server) {
+        if (camera != null) {
+            return;
+        }
+        camera = EntityType.MARKER.create(server);
+        if (camera == null) {
+            return;
+        }
+        camera.moveTo(getX(), getY() + 5.0D, getZ() - 14.0D, 0.0F, 0.0F);
+        server.addFreshEntity(camera);
+        for (ServerPlayer player : server.players()) {
+            player.setCamera(camera);
+        }
+    }
+
+    /** Moves the camera to a point at the given distance in front and height above the boss, looking at it. */
+    private void moveCamera(ServerLevel server, double dist, double height) {
+        if (camera == null) {
+            return;
+        }
+        double cx = getX();
+        double cy = getY() + 4.5D;
+        double cz = getZ();
+        double camX = cx;
+        double camY = cy + height;
+        double camZ = cz - dist;
+        double dx = cx - camX;
+        double dy = cy - camY;
+        double dz = cz - camZ;
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+        camera.moveTo(camX, camY, camZ, yaw, pitch);
+    }
+
+    private void clearCamera(ServerLevel server) {
+        for (ServerPlayer player : server.players()) {
+            player.setCamera(player);
+        }
+        if (camera != null) {
+            camera.discard();
+            camera = null;
+        }
+    }
+
+    /** The world-end sequence: peaceful mode, a slow zoom, then every mob in 128 blocks is erased. */
+    private void startWorldEnd() {
+        if (!(this.spawnLevel instanceof ServerLevel server)) {
+            return;
+        }
+        worldEndUsed = true;
+        worldEndTicks = 0;
+        savedDifficulty = server.getDifficulty();
+        server.getServer().setDifficulty(Difficulty.PEACEFUL, true);
+        ensureCamera(server);
+        title("THE WORLD IS END", "", ChatFormatting.WHITE, 10, 100, 30);
+    }
+
+    private void placeCamera(ServerLevel server, double dist, double height, double lookHeight) {
+        if (camera == null) {
+            return;
+        }
+        double cx = getX();
+        double cy = getY();
+        double cz = getZ();
+        double camX = cx;
+        double camY = cy + height;
+        double camZ = cz - dist;
+        double dx = cx - camX;
+        double dy = (cy + lookHeight) - camY;
+        double dz = cz - camZ;
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+        camera.moveTo(camX, camY, camZ, yaw, pitch);
+    }
+
+    /** Erases blocks in a 81-block cube around the boss, a few thousand per tick. */
+    private void drainBlocks(ServerLevel server) {
+        if (blockIdx < 0 || blockOrigin == null) {
+            return;
+        }
+        int size = 81;
+        int total = size * size * size;
+        for (int n = 0; n < 3000 && blockIdx < total; n++, blockIdx++) {
+            int i = blockIdx;
+            BlockPos pos = blockOrigin.offset(i % size - 40, i / (size * size) - 40, (i / size) % size - 40);
+            if (!server.isLoaded(pos)) {
+                continue;
+            }
+            if (!server.getBlockState(pos).isAir()) {
+                server.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
+            }
+        }
+        if (blockIdx >= total) {
+            blockIdx = -1;
+        }
+    }
+
+    /**
+     * The cinematic: the camera pulls out into space, the boss grows larger than the world,
+     * the area around it is destroyed, then the camera returns and the boss shrinks back.
+     */
+    private void worldEndTick(ServerLevel server) {
+        worldEndTicks++;
+        int t = worldEndTicks;
+        if (t <= 60) {
+            double p = t / 60.0D;
+            double e = p * p * (3.0D - 2.0D * p);
+            placeCamera(server, 14.0D + 90.0D * e, 5.0D + 160.0D * e, 4.5D + 40.0D * e);
+            this.entityData.set(SIZE, (int) (100 + 2900 * e));
+        } else if (t <= 250) {
+            placeCamera(server, 104.0D, 165.0D, 70.0D);
+        } else {
+            double p = Math.min(1.0D, (t - 250) / 50.0D);
+            double e = p * p * (3.0D - 2.0D * p);
+            placeCamera(server, 104.0D - 90.0D * e, 165.0D - 160.0D * e, 70.0D - 65.5D * e);
+            this.entityData.set(SIZE, (int) (3000 - 2900 * e));
+        }
+        if (t == 60) {
+            for (Entity e : server.getEntitiesOfClass(Entity.class, this.getBoundingBox().inflate(128.0D),
+                    e2 -> e2 != this && e2 != camera && !(e2 instanceof Player) && !e2.isRemoved())) {
+                eraseEntity(e);
+            }
+            blockOrigin = this.blockPosition();
+            blockIdx = 0;
+            server.playSound(null, getX(), getY(), getZ(), SoundEvents.WITHER_DEATH, SoundSource.HOSTILE, 6.0F, 0.5F);
+        }
+        drainBlocks(server);
+        if (t >= 300) {
+            worldEndTicks = -1;
+            if (savedDifficulty != null) {
+                server.getServer().setDifficulty(savedDifficulty, true);
+                savedDifficulty = null;
+            }
+            this.entityData.set(SIZE, 100);
+            clearCamera(server);
         }
     }
 
